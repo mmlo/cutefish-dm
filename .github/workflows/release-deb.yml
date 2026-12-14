@@ -1,0 +1,150 @@
+name: Release Debian packages
+
+on:
+  push:
+    branches:
+      - "release/login-keyboard-layout-fix"
+    tags:
+      - "v*-fix-login-keyboard-layout*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 45
+    steps:
+      - name: Install build tools and Cutefish repository
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends \
+            ca-certificates curl devscripts equivs git xz-utils
+          install -d -m 755 /etc/apt/keyrings
+          curl -fsSLo /etc/apt/keyrings/cutefish.asc https://download.cutefish.org/debian/cutefish.asc
+          echo "deb [signed-by=/etc/apt/keyrings/cutefish.asc] https://download.cutefish.org/debian trixie-nightly main" \
+            > /etc/apt/sources.list.d/cutefish.list
+          apt-get update -q
+
+      - name: Check out cutefish-dm (with PR #31 fix)
+        uses: actions/checkout@v4
+        with:
+          path: src/cutefish-dm
+          fetch-depth: 0
+
+      - name: Check out cutefishos/packaging
+        uses: actions/checkout@v4
+        with:
+          repository: cutefishos/packaging
+          ref: main
+          path: src/packaging
+          fetch-depth: 0
+
+      - name: Check out cutefish-compositor (with PR #160 fix)
+        uses: actions/checkout@v4
+        with:
+          repository: mmlo/cutefish-compositor
+          ref: release/login-keyboard-layout-fix
+          path: src/cutefish-compositor
+          fetch-depth: 0
+
+      - name: Build Debian packages
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          build_id="$(date -u +%Y%m%d%H%M%S)"
+          "$GITHUB_WORKSPACE/src/packaging/debian/build.sh" \
+            --install --snapshot --build "$build_id" \
+            cutefish-compositor cutefish-dm
+          mkdir -p /tmp/deb-out
+          find "$GITHUB_WORKSPACE/src/packaging/out/debian" -maxdepth 1 -type f \
+            \( -name 'cutefish-compositor_*.deb' -o -name 'cutefish-dm_*.deb' \) \
+            ! -name '*-dbgsym*' \
+            -exec cp {} /tmp/deb-out/ \;
+          test "$(find /tmp/deb-out -maxdepth 1 -name '*.deb' | wc -l)" -eq 2
+          (cd /tmp/deb-out && sha256sum *.deb > SHA256SUMS.txt)
+          ls -lh /tmp/deb-out
+          cat /tmp/deb-out/SHA256SUMS.txt
+
+      - name: Upload Debian packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-packages
+          path: /tmp/deb-out/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Debian packages
+        uses: actions/download-artifact@v4
+        with:
+          name: debian-packages
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          comp_deb="$(basename "$(find dist -maxdepth 1 -name 'cutefish-compositor_*.deb' | head -1)")"
+          dm_deb="$(basename "$(find dist -maxdepth 1 -name 'cutefish-dm_*.deb' | head -1)")"
+          test -n "$comp_deb"
+          test -n "$dm_deb"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="v1.0-fix-login-keyboard-layout"
+          fi
+
+          cat > notes.md <<EOF
+          Temporary Debian 13 (\`trixie\` / \`trixie-nightly\`) \`amd64\` build including both companion fixes for login screen keyboard layout:
+
+          - \`cutefish-dm\`: cutefishos/cutefish-dm#31 (rebased on \`main\`)
+          - \`cutefish-compositor\`: cutefishos/cutefish-compositor#160 (rebased on \`main\`)
+
+          Built from branch \`release/login-keyboard-layout-fix\` (\`${SHA:0:7}\`) on GitHub Actions (\`debian:trixie\`) using \`cutefishos/packaging\`.
+
+          ### Install on Cutefish Debian Trixie nightly
+
+          \`\`\`bash
+          sudo apt update && sudo apt full-upgrade
+          sudo apt install ./${comp_deb} ./${dm_deb}
+          \`\`\`
+
+          *(Optional)* Hold until both PRs are merged upstream:
+          \`\`\`bash
+          sudo apt-mark hold cutefish-compositor cutefish-dm
+          \`\`\`
+
+          Revert to upstream nightly once merged:
+          \`\`\`bash
+          sudo apt-mark unhold cutefish-compositor cutefish-dm
+          sudo apt update && sudo apt full-upgrade
+          \`\`\`
+
+          ### SHA-256
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" \
+              --title "cutefish-dm + cutefish-compositor (login keyboard layout fix)" \
+              --notes-file notes.md
+          else
+            gh release create "$tag" dist/* \
+              --target "$SHA" \
+              --title "cutefish-dm + cutefish-compositor (login keyboard layout fix)" \
+              --notes-file notes.md
+          fi
